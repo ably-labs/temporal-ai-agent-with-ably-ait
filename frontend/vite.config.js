@@ -6,5 +6,8 @@ export default defineConfig({
   server: {
     open: true,
     host: process.env.VITE_HOST ?? 'localhost',
+    proxy: {
+      '/ably-token': 'http://127.0.0.1:8000',
+    },
   },
 });

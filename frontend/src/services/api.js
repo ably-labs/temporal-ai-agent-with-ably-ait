@@ -63,15 +63,18 @@ export const apiService = {
         }
     },
 
-    async sendMessage(message) {
+    async sendMessage(message, messageId) {
         if (!message?.trim()) {
             throw new ApiError('Message cannot be empty', 400);
         }
 
         try {
+            const params = new URLSearchParams({ prompt: message });
+            if (messageId) params.set('messageId', messageId);
+
             const res = await fetchWithTimeout(
-                `${API_BASE_URL}/send-prompt?prompt=${encodeURIComponent(message)}`,
-                { 
+                `${API_BASE_URL}/send-prompt?${params}`,
+                {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json'

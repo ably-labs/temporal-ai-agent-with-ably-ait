@@ -2,18 +2,13 @@ import React, { useEffect, useState, useRef, useCallback } from "react";
 import NavBar from "../components/NavBar";
 import ChatWindow from "../components/ChatWindow";
 import { apiService } from "../services/api";
+import { useAblySession } from "../services/ably";
 
-const POLL_INTERVAL = 600; // 0.6 seconds
 const INITIAL_ERROR_STATE = { visible: false, message: '' };
-const CONVERSATION_FETCH_ERROR_DELAY_MS = 10000; // wait 10s before showing fetch errors
-const CONVERSATION_FETCH_ERROR_THRESHOLD = Math.ceil(
-    CONVERSATION_FETCH_ERROR_DELAY_MS / POLL_INTERVAL
-);
 
 export default function App() {
     const containerRef = useRef(null);
     const inputRef = useRef(null);
-    const pollingRef = useRef(null);
     const scrollTimeoutRef = useRef(null);
 
     const [conversation, setConversation] = useState([]);
@@ -25,104 +20,117 @@ export default function App() {
     const [bootstrapped, setBootstrapped] = useState(false);
 
     const errorTimerRef = useRef(null);
-    const conversationFetchErrorCountRef = useRef(0);
 
     const handleError = useCallback((error, context) => {
         console.error(`${context}:`, error);
 
-        const isConversationFetchError =
-            context === "fetching conversation" && (error.status === 404 || error.status === 408);
-
-        if (isConversationFetchError) {
-            if (error.status === 404) {
-                conversationFetchErrorCountRef.current += 1;
-
-                const hasExceededThreshold =
-                    conversationFetchErrorCountRef.current >= CONVERSATION_FETCH_ERROR_THRESHOLD;
-
-                if (!hasExceededThreshold) {
-                    return;
-                }
-            } else {
-                // For timeouts or other connectivity errors surface immediately
-                conversationFetchErrorCountRef.current = CONVERSATION_FETCH_ERROR_THRESHOLD;
-            }
-        } else {
-            conversationFetchErrorCountRef.current = 0;
-        }
-
-        const errorMessage = isConversationFetchError
-            ? "Error fetching conversation. Retrying..."
-            : `Error ${context.toLowerCase()}. Please try again.`;
+        const errorMessage = `Error ${context.toLowerCase()}. Please try again.`;
 
         setError(prevError => {
-            // If the same 404 error is already being displayed, don't reset state (prevents flickering)
             if (prevError.visible && prevError.message === errorMessage) {
                 return prevError;
             }
             return { visible: true, message: errorMessage };
         });
 
-        // Clear any existing timeout
         if (errorTimerRef.current) {
             clearTimeout(errorTimerRef.current);
         }
 
-        // Only auto-dismiss non-404 errors after 3 seconds
-        if (!isConversationFetchError) {
-            errorTimerRef.current = setTimeout(() => setError(INITIAL_ERROR_STATE), 3000);
-        }
+        errorTimerRef.current = setTimeout(() => setError(INITIAL_ERROR_STATE), 3000);
     }, []);
-
 
     const clearErrorOnSuccess = useCallback(() => {
         if (errorTimerRef.current) {
             clearTimeout(errorTimerRef.current);
         }
-        conversationFetchErrorCountRef.current = 0;
         setError(INITIAL_ERROR_STATE);
     }, []);
 
-    const fetchConversationHistory = useCallback(async () => {
-        try {
-            const data = await apiService.getConversationHistory();
-            const newConversation = data.messages || [];
+    // Ably is the durable session layer. ALL session messages (user + agent)
+    // flow through the Ably channel. This callback handles every message type.
+    const handleSessionMessage = useCallback((message) => {
+        const { actor, type } = message;
 
-            setConversation(prevConversation =>
-                JSON.stringify(prevConversation) !== JSON.stringify(newConversation) ? newConversation : prevConversation
-            );
-
-            if (newConversation.length > 0) {
-                const lastMsg = newConversation[newConversation.length - 1];
-                const isAgentMessage = lastMsg.actor === "agent";
-
-                setLoading(!isAgentMessage);
-                setDone(lastMsg.response.next === "done");
-
-                setLastMessage(prevLastMessage =>
-                    !prevLastMessage || lastMsg.response.response !== prevLastMessage.response.response
-                        ? lastMsg
-                        : prevLastMessage
-                );
-            } else {
-                setLoading(false);
-                setDone(true);
-                setLastMessage(null);
-            }
-
-            setBootstrapped(true);
-            clearErrorOnSuccess();
-        } catch (err) {
-            handleError(err, "fetching conversation");
+        if (type === 'session_reset') {
+            // Another tab (or this one) started a new chat.
+            // Clear all local state so every subscriber is in sync.
+            setConversation([]);
+            setLastMessage(null);
+            setLoading(true);
+            setDone(false);
+            return;
         }
-    }, [handleError, clearErrorOnSuccess]);
 
-    // Setup polling with cleanup
+        if (actor === 'user') {
+            // User message echoed back from the server via Ably.
+            // Match against our optimistic entry by _messageId to dedup.
+            const echoId = message._ablyMessageId;
+            setConversation(prev => {
+                const optimisticIdx = prev.findIndex(
+                    m => m.actor === 'user' && m._messageId && m._messageId === echoId
+                );
+                if (optimisticIdx >= 0) {
+                    // Promote optimistic → confirmed (remove temp flag)
+                    const updated = [...prev];
+                    updated[optimisticIdx] = { actor: 'user', response: message.response };
+                    return updated;
+                }
+                // No optimistic match — this is from another tab/device or rewind
+                return [...prev, { actor: 'user', response: message.response }];
+            });
+            clearErrorOnSuccess();
+            return;
+        }
+
+        if (actor === 'agent' || !actor) {
+            // Agent response (completed stream or non-streaming)
+            setConversation(prev => [...prev, { actor: 'agent', response: message }]);
+            setLastMessage({ actor: 'agent', response: message });
+            setLoading(false);
+            setDone(message.next === 'done');
+            clearErrorOnSuccess();
+            return;
+        }
+
+        // Confirmations and other session events — currently not rendered
+        // in conversation but could be in the future.
+    }, [clearErrorOnSuccess]);
+
+    const { streamingText, isStreaming } = useAblySession(handleSessionMessage);
+
+    // Bootstrap: fetch conversation history from Temporal on mount.
+    // This covers messages that have aged out of Ably's channel history.
+    // Once subscribed, Ably drives all session state updates in real time.
     useEffect(() => {
-        pollingRef.current = setInterval(fetchConversationHistory, POLL_INTERVAL);
+        const bootstrap = async () => {
+            try {
+                const data = await apiService.getConversationHistory();
+                const messages = data.messages || [];
 
-        return () => clearInterval(pollingRef.current);
-    }, [fetchConversationHistory]);
+                setConversation(messages);
+
+                if (messages.length > 0) {
+                    const lastMsg = messages[messages.length - 1];
+                    const isAgentMessage = lastMsg.actor === "agent";
+                    setLoading(!isAgentMessage);
+                    setDone(lastMsg.response?.next === "done");
+                    setLastMessage(lastMsg);
+                } else {
+                    setLoading(false);
+                    setDone(true);
+                    setLastMessage(null);
+                }
+
+                clearErrorOnSuccess();
+            } catch (err) {
+                handleError(err, "fetching conversation");
+            } finally {
+                setBootstrapped(true);
+            }
+        };
+        bootstrap();
+    }, [handleError, clearErrorOnSuccess]);
 
 
     const isNearBottomRef = useRef(true);
@@ -153,10 +161,10 @@ export default function App() {
     }, [scrollToBottom]);
 
     useEffect(() => {
-        if (lastMessage || conversation.length) {
+        if (lastMessage || streamingText || conversation.length) {
             scrollToBottom();
         }
-    }, [lastMessage, conversation.length, scrollToBottom]);
+    }, [lastMessage, streamingText, conversation.length, scrollToBottom]);
 
     useEffect(() => {
         if (inputRef.current && !loading && !done) {
@@ -174,12 +182,28 @@ export default function App() {
         const trimmedInput = userInput.trim();
         if (!trimmedInput) return;
 
+        // Generate a unique ID for optimistic dedup. The backend will use
+        // this as the Ably message id, so the echo can be matched by id
+        // instead of by content (robust even for duplicate messages).
+        const messageId = crypto.randomUUID();
+
         try {
             setLoading(true);
             setError(INITIAL_ERROR_STATE);
-            await apiService.sendMessage(trimmedInput);
+            // Show optimistic message immediately with the messageId for dedup
+            setConversation(prev => [...prev, {
+                actor: 'user',
+                response: trimmedInput,
+                _messageId: messageId,
+            }]);
             setUserInput("");
+            isNearBottomRef.current = true;
+            scrollToBottom();
+            await apiService.sendMessage(trimmedInput, messageId);
+            // loading stays true — cleared when agent response arrives via Ably
         } catch (err) {
+            // Remove optimistic user message on failure
+            setConversation(prev => prev.filter(m => m._messageId !== messageId));
             handleError(err, "sending message");
             setLoading(false);
         }
@@ -199,13 +223,12 @@ export default function App() {
     const handleStartNewChat = async () => {
         try {
             setError(INITIAL_ERROR_STATE);
-            setLoading(true);
+            // State clearing happens via the session_reset message from Ably,
+            // which keeps all tabs in sync. We just kick off the API call.
             await apiService.startWorkflow();
-            setConversation([]);
-            setLastMessage(null);
+            // loading stays true — cleared when welcome message arrives via Ably
         } catch (err) {
             handleError(err, "starting new chat");
-        } finally {
             setLoading(false);
         }
     };
@@ -233,6 +256,8 @@ export default function App() {
                             loading={loading}
                             onConfirm={handleConfirm}
                             onContentChange={handleContentChange}
+                            streamingText={streamingText}
+                            isStreaming={isStreaming}
                         />
                         {bootstrapped && done && (
                             <div className="text-center text-sm text-gray-500 dark:text-gray-400 mt-4
