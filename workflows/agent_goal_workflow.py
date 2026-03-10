@@ -246,6 +246,22 @@ class AgentGoalWorkflow:
         workflow.logger.info("signal received: end_chat")
         self.chat_ended = True
 
+    # Signal that comes from api/main.py via a post to /start-workflow
+    # Uses ContinueAsNew (Temporal best practice) for a clean restart
+    # while preserving the execution chain for audit.
+    @workflow.signal
+    async def reset_conversation(self) -> None:
+        """Signal handler for resetting the conversation via ContinueAsNew."""
+        workflow.logger.info("signal received: reset_conversation — continuing as new")
+        workflow.continue_as_new(
+            args=[
+                CombinedInput(
+                    tool_params=None,
+                    agent_goal=self.goal,
+                )
+            ]
+        )
+
     # Signal that can be sent from Temporal Workflow UI to enable debugging confirm and override .env setting
     @workflow.signal
     async def enable_debugging_confirm(self) -> None:
