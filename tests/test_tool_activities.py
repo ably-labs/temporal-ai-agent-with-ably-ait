@@ -20,6 +20,19 @@ from models.data_types import (
 )
 
 
+async def _make_streaming_response(json_content: str):
+    """Create a mock async streaming response that yields tokens character-by-character.
+
+    Simulates the litellm acompletion(stream=True) return: an async iterable of
+    chunk objects where each chunk.choices[0].delta.content is a token string.
+    """
+    for char in json_content:
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        chunk.choices[0].delta.content = char
+        yield chunk
+
+
 class TestToolActivities:
     """Test cases for ToolActivities."""
 
@@ -38,13 +51,13 @@ class TestToolActivities:
             agent_goal=sample_agent_goal,
         )
 
-        # Mock the agent_toolPlanner to return a valid response
+        # Mock _call_llm (used by both agent_toolPlanner and agent_validatePrompt)
         mock_response = {"validationResult": True, "validationFailedReason": {}}
 
         with patch.object(
-            self.tool_activities, "agent_toolPlanner", new_callable=AsyncMock
-        ) as mock_planner:
-            mock_planner.return_value = mock_response
+            self.tool_activities, "_call_llm", new_callable=AsyncMock
+        ) as mock_llm:
+            mock_llm.return_value = mock_response
 
             activity_env = ActivityEnvironment()
             result = await activity_env.run(
@@ -55,8 +68,10 @@ class TestToolActivities:
             assert result.validationResult is True
             assert result.validationFailedReason == {}
 
-            # Verify the mock was called with correct parameters
-            mock_planner.assert_called_once()
+            # Verify _call_llm was called with stream_to_ably=False
+            mock_llm.assert_called_once()
+            _, kwargs = mock_llm.call_args
+            assert kwargs.get("stream_to_ably") is False
 
     @pytest.mark.asyncio
     async def test_agent_validatePrompt_invalid_prompt(
@@ -69,7 +84,7 @@ class TestToolActivities:
             agent_goal=sample_agent_goal,
         )
 
-        # Mock the agent_toolPlanner to return an invalid response
+        # Mock _call_llm to return an invalid response
         mock_response = {
             "validationResult": False,
             "validationFailedReason": {
@@ -79,9 +94,9 @@ class TestToolActivities:
         }
 
         with patch.object(
-            self.tool_activities, "agent_toolPlanner", new_callable=AsyncMock
-        ) as mock_planner:
-            mock_planner.return_value = mock_response
+            self.tool_activities, "_call_llm", new_callable=AsyncMock
+        ) as mock_llm:
+            mock_llm.return_value = mock_response
 
             activity_env = ActivityEnvironment()
             result = await activity_env.run(
@@ -99,17 +114,22 @@ class TestToolActivities:
             prompt="Test prompt", context_instructions="Test context instructions"
         )
 
-        # Mock the completion function
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[
-            0
-        ].message.content = (
+        json_content = (
             '{"next": "confirm", "tool": "TestTool", "response": "Test response"}'
         )
 
-        with patch("activities.tool_activities.completion") as mock_completion:
-            mock_completion.return_value = mock_response
+        with patch(
+            "activities.tool_activities.acompletion", new_callable=AsyncMock
+        ) as mock_completion, patch(
+            "activities.tool_activities.create_stream_message",
+            new_callable=AsyncMock,
+            return_value="serial-1",
+        ), patch(
+            "activities.tool_activities.append_token", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.complete_stream", new_callable=AsyncMock
+        ):
+            mock_completion.return_value = _make_streaming_response(json_content)
 
             activity_env = ActivityEnvironment()
             result = await activity_env.run(
@@ -121,10 +141,11 @@ class TestToolActivities:
             assert result["tool"] == "TestTool"
             assert result["response"] == "Test response"
 
-            # Verify completion was called with correct parameters
+            # Verify acompletion was called with correct parameters
             mock_completion.assert_called_once()
             call_args = mock_completion.call_args[1]
             assert call_args["model"] == self.tool_activities.llm_model
+            assert call_args["stream"] is True
             assert len(call_args["messages"]) == 2
             assert call_args["messages"][0]["role"] == "system"
             assert call_args["messages"][1]["role"] == "user"
@@ -140,14 +161,20 @@ class TestToolActivities:
                 prompt="Test prompt", context_instructions="Test context instructions"
             )
 
-            mock_response = MagicMock()
-            mock_response.choices = [MagicMock()]
-            mock_response.choices[
-                0
-            ].message.content = '{"next": "done", "response": "Test"}'
+            json_content = '{"next": "done", "response": "Test"}'
 
-            with patch("activities.tool_activities.completion") as mock_completion:
-                mock_completion.return_value = mock_response
+            with patch(
+                "activities.tool_activities.acompletion", new_callable=AsyncMock
+            ) as mock_completion, patch(
+                "activities.tool_activities.create_stream_message",
+                new_callable=AsyncMock,
+                return_value="serial-1",
+            ), patch(
+                "activities.tool_activities.append_token", new_callable=AsyncMock
+            ), patch(
+                "activities.tool_activities.complete_stream", new_callable=AsyncMock
+            ):
+                mock_completion.return_value = _make_streaming_response(json_content)
 
                 activity_env = ActivityEnvironment()
                 await activity_env.run(tool_activities.agent_toolPlanner, prompt_input)
@@ -164,13 +191,20 @@ class TestToolActivities:
             prompt="Test prompt", context_instructions="Test context instructions"
         )
 
-        # Mock the completion function to return invalid JSON
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "Invalid JSON response"
-
-        with patch("activities.tool_activities.completion") as mock_completion:
-            mock_completion.return_value = mock_response
+        with patch(
+            "activities.tool_activities.acompletion", new_callable=AsyncMock
+        ) as mock_completion, patch(
+            "activities.tool_activities.create_stream_message",
+            new_callable=AsyncMock,
+            return_value="serial-1",
+        ), patch(
+            "activities.tool_activities.append_token", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.complete_stream", new_callable=AsyncMock
+        ):
+            mock_completion.return_value = _make_streaming_response(
+                "Invalid JSON response"
+            )
 
             activity_env = ActivityEnvironment()
             with pytest.raises(Exception):  # Should raise JSON parsing error
@@ -344,9 +378,9 @@ class TestEdgeCases:
         mock_response = {"validationResult": True, "validationFailedReason": {}}
 
         with patch.object(
-            self.tool_activities, "agent_toolPlanner", new_callable=AsyncMock
-        ) as mock_planner:
-            mock_planner.return_value = mock_response
+            self.tool_activities, "_call_llm", new_callable=AsyncMock
+        ) as mock_llm:
+            mock_llm.return_value = mock_response
 
             activity_env = ActivityEnvironment()
             result = await activity_env.run(
@@ -365,14 +399,21 @@ class TestEdgeCases:
             prompt=long_prompt, context_instructions="Test context instructions"
         )
 
-        # Mock the completion response
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[
-            0
-        ].message.content = '{"next": "done", "response": "Processed long prompt"}'
+        json_content = '{"next": "done", "response": "Processed long prompt"}'
 
-        with patch("activities.tool_activities.completion", return_value=mock_response):
+        with patch(
+            "activities.tool_activities.acompletion", new_callable=AsyncMock
+        ) as mock_completion, patch(
+            "activities.tool_activities.create_stream_message",
+            new_callable=AsyncMock,
+            return_value="serial-1",
+        ), patch(
+            "activities.tool_activities.append_token", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.complete_stream", new_callable=AsyncMock
+        ):
+            mock_completion.return_value = _make_streaming_response(json_content)
+
             activity_env = ActivityEnvironment()
             result = await activity_env.run(
                 self.tool_activities.agent_toolPlanner, tool_prompt_input

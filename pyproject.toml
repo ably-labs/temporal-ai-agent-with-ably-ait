@@ -22,6 +22,10 @@ dependencies = [
     "stripe>=11.4.1,<12",
     "gtfs-kit>=10.1.1,<11",
     "fastmcp>=2.7.0,<3",
+    # TODO: Switch to "ably>=3.2" when PR #670 is released.
+    # This branch fixes extras being dropped during update_message().
+    "ably @ git+https://github.com/ably/ably-python.git@fix/preserve-extras-in-send-update",
+    "partial-json-parser>=0.2.1.1.post3",
 ]
 
 [project.urls]

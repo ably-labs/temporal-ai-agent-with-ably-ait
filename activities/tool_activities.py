@@ -6,11 +6,17 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 from dotenv import load_dotenv
-from litellm import completion
+from litellm import acompletion
+from partial_json_parser import loads as partial_json_loads
 from temporalio import activity
 from temporalio.common import RawValue
 from temporalio.exceptions import ApplicationError
 
+from activities.ably_publisher import (
+    append_token,
+    complete_stream,
+    create_stream_message,
+)
 from models.data_types import (
     EnvLookupInput,
     EnvLookupOutput,
@@ -101,7 +107,11 @@ class ToolActivities:
             prompt=validation_prompt, context_instructions=context_instructions
         )
 
-        result = await self.agent_toolPlanner(prompt_input)
+        # Don't stream validation calls to Ably — only agent-facing
+        # responses should create Ably streams. Validation responses
+        # have no "response" field, so streaming would create orphaned
+        # messages that are never completed.
+        result = await self._call_llm(prompt_input, stream_to_ably=False)
 
         return ValidationResult(
             validationResult=result.get("validationResult", False),
@@ -110,6 +120,23 @@ class ToolActivities:
 
     @activity.defn
     async def agent_toolPlanner(self, input: ToolPromptInput) -> dict:
+        """Activity entry point for the LLM planner. Always streams to Ably."""
+        return await self._call_llm(input, stream_to_ably=True)
+
+    async def _call_llm(
+        self, input: ToolPromptInput, stream_to_ably: bool = True
+    ) -> dict:
+        """Call the LLM and optionally stream the response via Ably.
+
+        When stream_to_ably=True, uses the message-per-response pattern:
+        create a message, append token deltas, then update with status="complete".
+        When stream_to_ably=False (e.g. validation), skips Ably entirely.
+
+        Uses litellm's async streaming (acompletion) so the event loop yields
+        naturally between chunks — no manual sleep(0) hacks needed.
+
+        See: https://ably.com/docs/ai-transport/token-streaming/message-per-response
+        """
         messages = [
             {
                 "role": "system",
@@ -130,25 +157,59 @@ class ToolActivities:
                 "api_key": self.llm_key,
             }
 
-            # Add base_url if configured
             if self.llm_base_url:
                 completion_kwargs["base_url"] = self.llm_base_url
 
-            response = completion(**completion_kwargs)
-
-            response_content = response.choices[0].message.content
-            activity.logger.info(f"Raw LLM response: {repr(response_content)}")
-            activity.logger.info(f"LLM response content: {response_content}")
-            activity.logger.info(f"LLM response type: {type(response_content)}")
-            activity.logger.info(
-                f"LLM response length: {len(response_content) if response_content else 'None'}"
+            # Create an Ably message for streaming (message-per-response pattern).
+            channel_name = f"ai:{activity.info().workflow_id}"
+            msg_serial = (
+                await create_stream_message(channel_name) if stream_to_ably else None
             )
 
-            # Use the new sanitize function
-            response_content = self.sanitize_json_response(response_content)
-            activity.logger.info(f"Sanitized response: {repr(response_content)}")
+            accumulated = ""
+            last_response_len = 0
 
-            return self.parse_json_response(response_content)
+            # Use async streaming so the event loop yields between chunks,
+            # allowing Ably WebSocket sends to happen naturally.
+            response = await acompletion(stream=True, **completion_kwargs)
+
+            async for chunk in response:
+                token = chunk.choices[0].delta.content or ""
+                accumulated += token
+
+                # Extract the "response" field incrementally from partial JSON
+                # and stream it to the frontend via Ably appends.
+                if msg_serial:
+                    try:
+                        parsed = partial_json_loads(accumulated)
+                        if isinstance(parsed, dict) and "response" in parsed:
+                            current_len = len(parsed["response"])
+                            if current_len > last_response_len:
+                                delta = parsed["response"][last_response_len:]
+                                await append_token(channel_name, msg_serial, delta)
+                                last_response_len = current_len
+                    except (ValueError, KeyError):
+                        pass  # Partial JSON not yet parseable
+
+            response_content = self.sanitize_json_response(accumulated)
+            activity.logger.info(f"Streamed LLM response: {repr(response_content)}")
+            parsed_response = self.parse_json_response(response_content)
+
+            # Complete the Ably stream with the full structured response.
+            # The frontend updates its conversation state directly from this
+            # message, without an HTTP round-trip back to Temporal.
+            if msg_serial:
+                structured = {**parsed_response}
+                structured["force_confirm"] = os.environ.get(
+                    "SHOW_CONFIRM", "True"
+                ).lower() in ("true", "1", "yes")
+                await complete_stream(
+                    channel_name,
+                    msg_serial,
+                    structured_response=structured,
+                )
+
+            return parsed_response
         except Exception as e:
             print(f"Error in LLM completion: {str(e)}")
             raise
