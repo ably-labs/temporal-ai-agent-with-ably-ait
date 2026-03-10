@@ -5,42 +5,24 @@ import { apiService } from "../services/api";
 
 const POLL_INTERVAL = 600; // 0.6 seconds
 const INITIAL_ERROR_STATE = { visible: false, message: '' };
-const DEBOUNCE_DELAY = 300; // 300ms debounce for user input
 const CONVERSATION_FETCH_ERROR_DELAY_MS = 10000; // wait 10s before showing fetch errors
 const CONVERSATION_FETCH_ERROR_THRESHOLD = Math.ceil(
     CONVERSATION_FETCH_ERROR_DELAY_MS / POLL_INTERVAL
 );
-
-function useDebounce(value, delay) {
-    const [debouncedValue, setDebouncedValue] = useState(value);
-
-    useEffect(() => {
-        const handler = setTimeout(() => {
-            setDebouncedValue(value);
-        }, delay);
-
-        return () => {
-            clearTimeout(handler);
-        };
-    }, [value, delay]);
-
-    return debouncedValue;
-}
 
 export default function App() {
     const containerRef = useRef(null);
     const inputRef = useRef(null);
     const pollingRef = useRef(null);
     const scrollTimeoutRef = useRef(null);
-    
+
     const [conversation, setConversation] = useState([]);
     const [lastMessage, setLastMessage] = useState(null);
     const [userInput, setUserInput] = useState("");
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(INITIAL_ERROR_STATE);
-    const [done, setDone] = useState(true);
-
-    const debouncedUserInput = useDebounce(userInput, DEBOUNCE_DELAY);
+    const [done, setDone] = useState(false);
+    const [bootstrapped, setBootstrapped] = useState(false);
 
     const errorTimerRef = useRef(null);
     const conversationFetchErrorCountRef = useRef(0);
@@ -91,8 +73,8 @@ export default function App() {
             errorTimerRef.current = setTimeout(() => setError(INITIAL_ERROR_STATE), 3000);
         }
     }, []);
-    
-    
+
+
     const clearErrorOnSuccess = useCallback(() => {
         if (errorTimerRef.current) {
             clearTimeout(errorTimerRef.current);
@@ -100,23 +82,23 @@ export default function App() {
         conversationFetchErrorCountRef.current = 0;
         setError(INITIAL_ERROR_STATE);
     }, []);
-    
+
     const fetchConversationHistory = useCallback(async () => {
         try {
             const data = await apiService.getConversationHistory();
             const newConversation = data.messages || [];
-            
-            setConversation(prevConversation => 
+
+            setConversation(prevConversation =>
                 JSON.stringify(prevConversation) !== JSON.stringify(newConversation) ? newConversation : prevConversation
             );
-    
+
             if (newConversation.length > 0) {
                 const lastMsg = newConversation[newConversation.length - 1];
                 const isAgentMessage = lastMsg.actor === "agent";
-                
+
                 setLoading(!isAgentMessage);
                 setDone(lastMsg.response.next === "done");
-    
+
                 setLastMessage(prevLastMessage =>
                     !prevLastMessage || lastMsg.response.response !== prevLastMessage.response.response
                         ? lastMsg
@@ -127,34 +109,43 @@ export default function App() {
                 setDone(true);
                 setLastMessage(null);
             }
-    
-            // Successfully fetched data, clear any persistent errors
+
+            setBootstrapped(true);
             clearErrorOnSuccess();
         } catch (err) {
             handleError(err, "fetching conversation");
         }
     }, [handleError, clearErrorOnSuccess]);
-    
+
     // Setup polling with cleanup
     useEffect(() => {
         pollingRef.current = setInterval(fetchConversationHistory, POLL_INTERVAL);
-        
+
         return () => clearInterval(pollingRef.current);
     }, [fetchConversationHistory]);
-    
+
+
+    const isNearBottomRef = useRef(true);
+
+    const checkIfNearBottom = useCallback(() => {
+        const el = containerRef.current;
+        if (!el) return;
+        const threshold = 80; // px from bottom
+        isNearBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
+    }, []);
 
     const scrollToBottom = useCallback(() => {
-        if (containerRef.current) {
-            if (scrollTimeoutRef.current) {
-                clearTimeout(scrollTimeoutRef.current);
-            }
-            
-            scrollTimeoutRef.current = setTimeout(() => {
-                const element = containerRef.current;
-                element.scrollTop = element.scrollHeight;
-                scrollTimeoutRef.current = null;
-            }, 100);
+        if (!isNearBottomRef.current) return;
+        const el = containerRef.current;
+        if (!el) return;
+        if (scrollTimeoutRef.current) {
+            clearTimeout(scrollTimeoutRef.current);
         }
+        scrollTimeoutRef.current = setTimeout(() => {
+            el.scrollTop = el.scrollHeight;
+            scrollTimeoutRef.current = null;
+        }, 50);
     }, []);
 
     const handleContentChange = useCallback(() => {
@@ -162,16 +153,16 @@ export default function App() {
     }, [scrollToBottom]);
 
     useEffect(() => {
-        if (lastMessage) {
+        if (lastMessage || conversation.length) {
             scrollToBottom();
         }
-    }, [lastMessage, scrollToBottom]);
+    }, [lastMessage, conversation.length, scrollToBottom]);
 
     useEffect(() => {
         if (inputRef.current && !loading && !done) {
             inputRef.current.focus();
         }
-        
+
         return () => {
             if (scrollTimeoutRef.current) {
                 clearTimeout(scrollTimeoutRef.current);
@@ -182,7 +173,7 @@ export default function App() {
     const handleSendMessage = async () => {
         const trimmedInput = userInput.trim();
         if (!trimmedInput) return;
-        
+
         try {
             setLoading(true);
             setError(INITIAL_ERROR_STATE);
@@ -224,17 +215,18 @@ export default function App() {
             <NavBar title="Temporal AI Agent 🤖" />
 
             {error.visible && (
-                <div className="fixed top-16 left-1/2 transform -translate-x-1/2 
-                    bg-red-500 text-white px-4 py-2 rounded shadow-lg z-50 
+                <div className="fixed top-16 left-1/2 transform -translate-x-1/2
+                    bg-red-500 text-white px-4 py-2 rounded shadow-lg z-50
                     transition-opacity duration-300">
                     {error.message}
                 </div>
             )}
 
             <div className="flex-grow flex justify-center px-4 py-2 overflow-hidden">
-                <div className="w-full max-w-lg bg-white dark:bg-gray-900 p-8 px-3 rounded shadow-md 
+                <div className="w-full max-w-lg bg-white dark:bg-gray-900 p-8 px-3 rounded shadow-md
                     flex flex-col overflow-hidden">
-                    <div ref={containerRef} 
+                    <div ref={containerRef}
+                        onScroll={checkIfNearBottom}
                         className="flex-grow overflow-y-auto pb-20 pt-10 scroll-smooth">
                         <ChatWindow
                             conversation={conversation}
@@ -242,8 +234,8 @@ export default function App() {
                             onConfirm={handleConfirm}
                             onContentChange={handleContentChange}
                         />
-                        {done && (
-                            <div className="text-center text-sm text-gray-500 dark:text-gray-400 mt-4 
+                        {bootstrapped && done && (
+                            <div className="text-center text-sm text-gray-500 dark:text-gray-400 mt-4
                                 animate-fade-in">
                                 Chat ended
                             </div>
@@ -252,7 +244,7 @@ export default function App() {
                 </div>
             </div>
 
-            <div className="fixed bottom-0 left-1/2 transform -translate-x-1/2 
+            <div className="fixed bottom-0 left-1/2 transform -translate-x-1/2
                 w-full max-w-lg bg-white dark:bg-gray-900 p-4
                 border-t border-gray-300 dark:border-gray-700 shadow-lg
                 transition-all duration-200"
@@ -276,7 +268,7 @@ export default function App() {
                     />
                     <button
                         type="submit"
-                        className={`bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-r 
+                        className={`bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-r
                             transition-all duration-200
                             ${loading || done ? "opacity-50 cursor-not-allowed" : ""}`}
                         disabled={loading || done}
@@ -285,15 +277,15 @@ export default function App() {
                         Send
                     </button>
                 </form>
-                
+
                 <div className="text-right mt-3">
                     <button
                         onClick={handleStartNewChat}
-                        className={`text-sm underline text-gray-600 dark:text-gray-400 
-                            hover:text-gray-800 dark:hover:text-gray-200 
+                        className={`text-sm underline text-gray-600 dark:text-gray-400
+                            hover:text-gray-800 dark:hover:text-gray-200
                             transition-all duration-200
-                            ${!done ? "opacity-0 cursor-not-allowed" : ""}`}
-                        disabled={!done}
+                            ${loading ? "opacity-50 cursor-not-allowed" : ""}`}
+                        disabled={loading}
                         aria-label="Start new chat"
                     >
                         Start New Chat
