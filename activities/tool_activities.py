@@ -16,6 +16,8 @@ from activities.ably_publisher import (
     append_token,
     complete_stream,
     create_stream_message,
+    enter_agent_presence,
+    leave_agent_presence,
 )
 from models.data_types import (
     EnvLookupInput,
@@ -162,54 +164,73 @@ class ToolActivities:
 
             # Create an Ably message for streaming (message-per-response pattern).
             channel_name = f"ai:{activity.info().workflow_id}"
-            msg_serial = (
-                await create_stream_message(channel_name) if stream_to_ably else None
-            )
 
-            accumulated = ""
-            last_response_len = 0
+            # Enter presence so all subscribers see the agent is thinking.
+            # This fires before the LLM call, covering the "waiting for first
+            # token" gap that would otherwise only show in the sending tab.
+            if stream_to_ably:
+                await enter_agent_presence(channel_name)
 
-            # Use async streaming so the event loop yields between chunks,
-            # allowing Ably WebSocket sends to happen naturally.
-            response = await acompletion(stream=True, **completion_kwargs)
-
-            async for chunk in response:
-                token = chunk.choices[0].delta.content or ""
-                accumulated += token
-
-                # Extract the "response" field incrementally from partial JSON
-                # and stream it to the frontend via Ably appends.
-                if msg_serial:
-                    try:
-                        parsed = partial_json_loads(accumulated)
-                        if isinstance(parsed, dict) and "response" in parsed:
-                            current_len = len(parsed["response"])
-                            if current_len > last_response_len:
-                                delta = parsed["response"][last_response_len:]
-                                await append_token(channel_name, msg_serial, delta)
-                                last_response_len = current_len
-                    except (ValueError, KeyError):
-                        pass  # Partial JSON not yet parseable
-
-            response_content = self.sanitize_json_response(accumulated)
-            activity.logger.info(f"Streamed LLM response: {repr(response_content)}")
-            parsed_response = self.parse_json_response(response_content)
-
-            # Complete the Ably stream with the full structured response.
-            # The frontend updates its conversation state directly from this
-            # message, without an HTTP round-trip back to Temporal.
-            if msg_serial:
-                structured = {**parsed_response}
-                structured["force_confirm"] = os.environ.get(
-                    "SHOW_CONFIRM", "True"
-                ).lower() in ("true", "1", "yes")
-                await complete_stream(
-                    channel_name,
-                    msg_serial,
-                    structured_response=structured,
+            try:
+                msg_serial = (
+                    await create_stream_message(channel_name)
+                    if stream_to_ably
+                    else None
                 )
 
-            return parsed_response
+                accumulated = ""
+                last_response_len = 0
+
+                # Use async streaming so the event loop yields between chunks,
+                # allowing Ably WebSocket sends to happen naturally.
+                response = await acompletion(stream=True, **completion_kwargs)
+
+                async for chunk in response:
+                    token = chunk.choices[0].delta.content or ""
+                    accumulated += token
+
+                    # Extract the "response" field incrementally from partial JSON
+                    # and stream it to the frontend via Ably appends.
+                    if msg_serial:
+                        try:
+                            parsed = partial_json_loads(accumulated)
+                            if isinstance(parsed, dict) and "response" in parsed:
+                                current_len = len(parsed["response"])
+                                if current_len > last_response_len:
+                                    delta = parsed["response"][last_response_len:]
+                                    await append_token(
+                                        channel_name, msg_serial, delta
+                                    )
+                                    last_response_len = current_len
+                        except (ValueError, KeyError):
+                            pass  # Partial JSON not yet parseable
+
+                response_content = self.sanitize_json_response(accumulated)
+                activity.logger.info(
+                    f"Streamed LLM response: {repr(response_content)}"
+                )
+                parsed_response = self.parse_json_response(response_content)
+
+                # Complete the Ably stream with the full structured response.
+                # The frontend updates its conversation state directly from this
+                # message, without an HTTP round-trip back to Temporal.
+                if msg_serial:
+                    structured = {**parsed_response}
+                    structured["force_confirm"] = os.environ.get(
+                        "SHOW_CONFIRM", "True"
+                    ).lower() in ("true", "1", "yes")
+                    await complete_stream(
+                        channel_name,
+                        msg_serial,
+                        structured_response=structured,
+                    )
+
+                return parsed_response
+            finally:
+                # Always leave presence — even on error. If the worker crashes
+                # before this runs, Ably auto-fires presence leave on disconnect.
+                if stream_to_ably:
+                    await leave_agent_presence(channel_name)
         except Exception as e:
             print(f"Error in LLM completion: {str(e)}")
             raise

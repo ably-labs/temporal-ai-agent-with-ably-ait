@@ -10,6 +10,13 @@ Two publishing patterns are used:
   Non-streaming (single complete message):
     1. publish_complete_message() — publish with extras.headers.status="complete"
 
+  Presence (agent thinking indicator):
+    1. enter_agent_presence() — signal that the agent is processing
+    2. leave_agent_presence() — signal that the agent has finished
+    Presence is visible to all subscribers on the channel, so every tab/device
+    sees when the agent is thinking. If the worker crashes, Ably automatically
+    fires a presence leave event — no stale "thinking" indicators.
+
 Convention: a subscriber receiving a message checks extras.headers.status.
 If status="complete", the message is final — no further appends or updates
 will follow. If status is absent, the message is part of an active stream
@@ -45,7 +52,7 @@ async def get_ably_client() -> Optional[AblyRealtime]:
         api_key = os.environ.get("ABLY_API_KEY")
         if not api_key:
             return None
-        _ably_client = AblyRealtime(api_key)
+        _ably_client = AblyRealtime(api_key, client_id="temporal-agent")
         await _ably_client.connection.once_async("connected")
     return _ably_client
 
@@ -129,3 +136,38 @@ async def complete_stream(
     if structured_response is not None:
         msg_kwargs["data"] = structured_response
     await channel.update_message(Message(**msg_kwargs))
+
+
+async def enter_agent_presence(channel_name: str) -> None:
+    """Enter presence on the session channel to signal the agent is processing.
+
+    All subscribers (every tab/device) see this and can show a "thinking"
+    indicator. If the worker crashes, Ably automatically fires a presence
+    leave event — no stale indicators.
+
+    Best-effort: errors are logged but never propagated. Presence is a UX
+    enhancement — it must not cause Temporal activity failures or retries.
+    """
+    try:
+        client = await get_ably_client()
+        if client is None:
+            return
+        channel = client.channels.get(channel_name)
+        await channel.presence.enter({"status": "processing"})
+    except Exception as e:
+        print(f"[presence] enter failed (non-fatal): {e}")
+
+
+async def leave_agent_presence(channel_name: str) -> None:
+    """Leave presence to signal the agent has finished processing.
+
+    Best-effort: see enter_agent_presence for rationale.
+    """
+    try:
+        client = await get_ably_client()
+        if client is None:
+            return
+        channel = client.channels.get(channel_name)
+        await channel.presence.leave()
+    except Exception as e:
+        print(f"[presence] leave failed (non-fatal): {e}")

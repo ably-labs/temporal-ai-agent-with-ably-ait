@@ -97,7 +97,14 @@ export default function App() {
         // in conversation but could be in the future.
     }, [clearErrorOnSuccess]);
 
-    const { streamingText, isStreaming } = useAblySession(handleSessionMessage);
+    const { streamingText, isStreaming, agentPresent } = useAblySession(handleSessionMessage);
+
+    // The agent's working state should be visible to ALL tabs, not just the
+    // one that sent the message. Three signals contribute:
+    //   - loading: local optimistic state (instant in the sending tab)
+    //   - agentPresent: Ably Presence (all tabs, covers the pre-stream gap)
+    //   - isStreaming: Ably message stream in progress (all tabs)
+    const agentWorking = loading || agentPresent || isStreaming;
 
     // Bootstrap: fetch conversation history from Temporal on mount.
     // This covers messages that have aged out of Ably's channel history.
@@ -253,7 +260,7 @@ export default function App() {
                         className="flex-grow overflow-y-auto pb-20 pt-10 scroll-smooth">
                         <ChatWindow
                             conversation={conversation}
-                            loading={loading}
+                            loading={agentWorking}
                             onConfirm={handleConfirm}
                             onContentChange={handleContentChange}
                             streamingText={streamingText}
@@ -284,19 +291,19 @@ export default function App() {
                         className={`flex-grow rounded-l px-3 py-2 border border-gray-300
                             dark:bg-gray-700 dark:border-gray-600 focus:outline-none
                             transition-opacity duration-200
-                            ${loading || done ? "opacity-50 cursor-not-allowed" : ""}`}
+                            ${agentWorking || done ? "opacity-50 cursor-not-allowed" : ""}`}
                         placeholder="Type your message..."
                         value={userInput}
                         onChange={(e) => setUserInput(e.target.value)}
-                        disabled={loading || done}
+                        disabled={agentWorking || done}
                         aria-label="Type your message"
                     />
                     <button
                         type="submit"
                         className={`bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-r
                             transition-all duration-200
-                            ${loading || done ? "opacity-50 cursor-not-allowed" : ""}`}
-                        disabled={loading || done}
+                            ${agentWorking || done ? "opacity-50 cursor-not-allowed" : ""}`}
+                        disabled={agentWorking || done}
                         aria-label="Send message"
                     >
                         Send

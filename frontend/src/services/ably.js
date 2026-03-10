@@ -75,11 +75,12 @@ function parseMessageData(data) {
  *     actor="agent" → completed agent response (tool_data)
  * @param {string} workflowId - Temporal workflow ID (channel = ai:{workflowId})
  *
- * Returns { streamingText, isStreaming }.
+ * Returns { streamingText, isStreaming, agentPresent }.
  */
 export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') {
     const [streamingText, setStreamingText] = useState('');
     const [isStreaming, setIsStreaming] = useState(false);
+    const [agentPresent, setAgentPresent] = useState(false);
     const channelRef = useRef(null);
     const responsesRef = useRef(new Map());
     const activeSerialRef = useRef(null);
@@ -161,6 +162,18 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
             }
         });
 
+        // Presence: the agent enters presence while processing a prompt.
+        // All subscribers see this, so every tab shows a thinking indicator.
+        // If the worker crashes, Ably auto-fires a leave event.
+        channel.presence.subscribe((msg) => {
+            if (!mounted) return;
+            if (msg.action === 'enter' || msg.action === 'update') {
+                setAgentPresent(true);
+            } else if (msg.action === 'leave') {
+                setAgentPresent(false);
+            }
+        });
+
         // After attaching, check for in-flight streams via history.
         // untilAttach guarantees no gap between history and live subscription.
         //
@@ -169,6 +182,16 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
         // it to distinguish completed messages from in-flight streams.
         channel.whenState('attached').then(async () => {
             if (!mounted) return;
+
+            // Check if the agent is already present (opened a new tab
+            // while the agent is mid-processing).
+            try {
+                const members = await channel.presence.get();
+                if (mounted) setAgentPresent(members.length > 0);
+            } catch (_) {
+                // Best-effort
+            }
+
             try {
                 const history = await channel.history({ untilAttach: true, limit: 1 });
                 if (history.items.length === 0) return;
@@ -195,8 +218,9 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
         return () => {
             mounted = false;
             channel.unsubscribe();
+            channel.presence.unsubscribe();
         };
     }, [workflowId]);
 
-    return { streamingText, isStreaming };
+    return { streamingText, isStreaming, agentPresent };
 }

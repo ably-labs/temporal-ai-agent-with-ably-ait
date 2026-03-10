@@ -63,7 +63,7 @@ async def get_ably_token():
 
     client = AblyRest(api_key)
     token_request = await client.auth.create_token_request(
-        {"capability": {"ai:*": ["subscribe", "history"]}}
+        {"capability": {"ai:*": ["subscribe", "history", "presence"]}}
     )
     return token_request.to_dict()
 

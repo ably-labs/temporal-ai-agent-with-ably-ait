@@ -128,6 +128,10 @@ class TestToolActivities:
             "activities.tool_activities.append_token", new_callable=AsyncMock
         ), patch(
             "activities.tool_activities.complete_stream", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.enter_agent_presence", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.leave_agent_presence", new_callable=AsyncMock
         ):
             mock_completion.return_value = _make_streaming_response(json_content)
 
@@ -173,6 +177,12 @@ class TestToolActivities:
                 "activities.tool_activities.append_token", new_callable=AsyncMock
             ), patch(
                 "activities.tool_activities.complete_stream", new_callable=AsyncMock
+            ), patch(
+                "activities.tool_activities.enter_agent_presence",
+                new_callable=AsyncMock,
+            ), patch(
+                "activities.tool_activities.leave_agent_presence",
+                new_callable=AsyncMock,
             ):
                 mock_completion.return_value = _make_streaming_response(json_content)
 
@@ -201,6 +211,10 @@ class TestToolActivities:
             "activities.tool_activities.append_token", new_callable=AsyncMock
         ), patch(
             "activities.tool_activities.complete_stream", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.enter_agent_presence", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.leave_agent_presence", new_callable=AsyncMock
         ):
             mock_completion.return_value = _make_streaming_response(
                 "Invalid JSON response"
@@ -411,6 +425,10 @@ class TestEdgeCases:
             "activities.tool_activities.append_token", new_callable=AsyncMock
         ), patch(
             "activities.tool_activities.complete_stream", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.enter_agent_presence", new_callable=AsyncMock
+        ), patch(
+            "activities.tool_activities.leave_agent_presence", new_callable=AsyncMock
         ):
             mock_completion.return_value = _make_streaming_response(json_content)
 
