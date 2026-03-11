@@ -11,6 +11,7 @@ export default function App() {
     const inputRef = useRef(null);
     const scrollTimeoutRef = useRef(null);
 
+    const [workflowId, setWorkflowId] = useState(null);
     const [conversation, setConversation] = useState([]);
     const [lastMessage, setLastMessage] = useState(null);
     const [userInput, setUserInput] = useState("");
@@ -97,7 +98,7 @@ export default function App() {
         // in conversation but could be in the future.
     }, [clearErrorOnSuccess]);
 
-    const { streamingText, isStreaming, agentPresent } = useAblySession(handleSessionMessage);
+    const { streamingText, isStreaming, agentPresent } = useAblySession(handleSessionMessage, workflowId);
 
     // The agent's working state should be visible to ALL tabs, not just the
     // one that sent the message. Three signals contribute:
@@ -113,6 +114,7 @@ export default function App() {
         const bootstrap = async () => {
             try {
                 const data = await apiService.getConversationHistory();
+                if (data?.workflowId) setWorkflowId(data.workflowId);
                 const messages = data.messages || [];
 
                 setConversation(messages);
@@ -206,7 +208,9 @@ export default function App() {
             setUserInput("");
             isNearBottomRef.current = true;
             scrollToBottom();
-            await apiService.sendMessage(trimmedInput, messageId);
+            const result = await apiService.sendMessage(trimmedInput, messageId);
+            // Capture workflowId from the first send (or if it changed)
+            if (result?.workflowId) setWorkflowId(result.workflowId);
             // loading stays true — cleared when agent response arrives via Ably
         } catch (err) {
             // Remove optimistic user message on failure
@@ -232,7 +236,8 @@ export default function App() {
             setError(INITIAL_ERROR_STATE);
             // State clearing happens via the session_reset message from Ably,
             // which keeps all tabs in sync. We just kick off the API call.
-            await apiService.startWorkflow();
+            const result = await apiService.startWorkflow();
+            if (result?.workflowId) setWorkflowId(result.workflowId);
             // loading stays true — cleared when welcome message arrives via Ably
         } catch (err) {
             handleError(err, "starting new chat");

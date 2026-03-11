@@ -87,89 +87,52 @@ class AgentGoalWorkflow:
         waiting_for_confirm = False
         current_tool = None
 
-        # The _session_clients dict in ably_publisher caches one Ably Realtime
-        # client per workflow session. This is intentional: creating a fresh
-        # WebSocket per activity call would be expensive and would break presence
-        # continuity (each enter/leave pair must come from the same connection).
-        # We use try/finally here to ensure the cached client is always closed —
-        # even if the workflow fails unexpectedly — preventing connection leaks.
-        try:
-            # This is the main interactive loop. Main responsibilities:
-            #   - Selecting and changing goals as directed by the user
-            #   - reacting to user input (from signals)
-            #   - validating user input to make sure it makes sense with the current goal and tools
-            #   - calling the LLM through activities to determine next steps and prompts
-            #   - executing the selected tools via activities
-            while True:
-                # wait indefinitely for input from signals - user_prompt, end_chat, or confirm as defined below
-                await workflow.wait_condition(
-                    lambda: bool(self.prompt_queue) or self.chat_ended or self.confirmed
+        # Each activity that needs an Ably Realtime client creates and closes its own.
+        # This is correct because Temporal activities have no worker affinity —
+        # sequential activities from the same workflow can land on different workers.
+
+        # This is the main interactive loop. Main responsibilities:
+        #   - Selecting and changing goals as directed by the user
+        #   - reacting to user input (from signals)
+        #   - validating user input to make sure it makes sense with the current goal and tools
+        #   - calling the LLM through activities to determine next steps and prompts
+        #   - executing the selected tools via activities
+        while True:
+            # wait indefinitely for input from signals - user_prompt, end_chat, or confirm as defined below
+            await workflow.wait_condition(
+                lambda: bool(self.prompt_queue) or self.chat_ended or self.confirmed
+            )
+
+            # handle chat should end. When chat ends, push conversation history to workflow results.
+            if self.chat_should_end():
+                return f"{self.conversation_history}"
+
+            # Execute the tool
+            if self.ready_for_tool_execution(waiting_for_confirm, current_tool):
+                waiting_for_confirm = await self.execute_tool(current_tool)
+                continue
+
+            # process forward on the prompt queue if any
+            if self.prompt_queue:
+                # get most recent prompt
+                prompt = self.prompt_queue.popleft()
+                workflow.logger.info(
+                    f"workflow step: processing message on the prompt queue, message is {prompt}"
                 )
 
-                # handle chat should end. When chat ends, push conversation history to workflow results.
-                if self.chat_should_end():
-                    return f"{self.conversation_history}"
+                # Validate user-provided prompts
+                if self.is_user_prompt(prompt):
+                    self.add_message("user", prompt)
 
-                # Execute the tool
-                if self.ready_for_tool_execution(waiting_for_confirm, current_tool):
-                    waiting_for_confirm = await self.execute_tool(current_tool)
-                    continue
-
-                # process forward on the prompt queue if any
-                if self.prompt_queue:
-                    # get most recent prompt
-                    prompt = self.prompt_queue.popleft()
-                    workflow.logger.info(
-                        f"workflow step: processing message on the prompt queue, message is {prompt}"
-                    )
-
-                    # Validate user-provided prompts
-                    if self.is_user_prompt(prompt):
-                        self.add_message("user", prompt)
-
-                        # Validate the prompt before proceeding
-                        validation_input = ValidationInput(
-                            prompt=prompt,
-                            conversation_history=self.conversation_history,
-                            agent_goal=self.goal,
-                        )
-                        validation_result = await workflow.execute_activity_method(
-                            ToolActivities.agent_validatePrompt,
-                            args=[validation_input],
-                            schedule_to_close_timeout=LLM_ACTIVITY_SCHEDULE_TO_CLOSE_TIMEOUT,
-                            start_to_close_timeout=LLM_ACTIVITY_START_TO_CLOSE_TIMEOUT,
-                            retry_policy=RetryPolicy(
-                                initial_interval=timedelta(seconds=5), backoff_coefficient=1
-                            ),
-                        )
-
-                        # If validation fails, provide that feedback to the user - i.e., "your words make no sense, puny human" end this iteration of processing
-                        if not validation_result.validationResult:
-                            workflow.logger.warning(
-                                f"Prompt validation failed: {validation_result.validationFailedReason}"
-                            )
-                            self.add_message(
-                                "agent", validation_result.validationFailedReason
-                            )
-                            continue
-
-                    # If valid, proceed with generating the context and prompt
-                    context_instructions = generate_genai_prompt(
-                        agent_goal=self.goal,
+                    # Validate the prompt before proceeding
+                    validation_input = ValidationInput(
+                        prompt=prompt,
                         conversation_history=self.conversation_history,
-                        multi_goal_mode=self.multi_goal_mode,
-                        raw_json=self.tool_data,
-                        mcp_tools_info=self.mcp_tools_info,
+                        agent_goal=self.goal,
                     )
-
-                    prompt_input = ToolPromptInput(
-                        prompt=prompt, context_instructions=context_instructions
-                    )
-
-                    # connect to LLM and execute to get next steps
-                    tool_data = await workflow.execute_activity_method(
-                        ToolActivities.agent_toolPlanner,
-                        prompt_input,
+                    validation_result = await workflow.execute_activity_method(
+                        ToolActivities.agent_validatePrompt,
+                        args=[validation_input],
                         schedule_to_close_timeout=LLM_ACTIVITY_SCHEDULE_TO_CLOSE_TIMEOUT,
                         start_to_close_timeout=LLM_ACTIVITY_START_TO_CLOSE_TIMEOUT,
                         retry_policy=RetryPolicy(
@@ -177,59 +140,91 @@ class AgentGoalWorkflow:
                         ),
                     )
 
-                    tool_data["force_confirm"] = self.show_tool_args_confirmation
-                    self.tool_data = tool_data
+                    # If validation fails, provide that feedback to the user - i.e., "your words make no sense, puny human" end this iteration of processing
+                    if not validation_result.validationResult:
+                        workflow.logger.warning(
+                            f"Prompt validation failed: {validation_result.validationFailedReason}"
+                        )
+                        self.add_message(
+                            "agent", validation_result.validationFailedReason
+                        )
+                        continue
 
-                    # process the tool as dictated by the prompt response - what to do next, and with which tool
-                    next_step = tool_data.get("next")
-                    current_tool = tool_data.get("tool")
+                # If valid, proceed with generating the context and prompt
+                context_instructions = generate_genai_prompt(
+                    agent_goal=self.goal,
+                    conversation_history=self.conversation_history,
+                    multi_goal_mode=self.multi_goal_mode,
+                    raw_json=self.tool_data,
+                    mcp_tools_info=self.mcp_tools_info,
+                )
 
-                    workflow.logger.info(
-                        f"next_step: {next_step}, current tool is {current_tool}"
-                    )
+                prompt_input = ToolPromptInput(
+                    prompt=prompt, context_instructions=context_instructions
+                )
 
-                    # make sure we're ready to run the tool & have everything we need
-                    if next_step == "confirm" and current_tool:
-                        args = tool_data.get("args", {})
-                        # if we're missing arguments, ask for them
-                        if await helpers.handle_missing_args(
-                            current_tool, args, tool_data, self.prompt_queue
-                        ):
-                            continue
+                # connect to LLM and execute to get next steps
+                tool_data = await workflow.execute_activity_method(
+                    ToolActivities.agent_toolPlanner,
+                    prompt_input,
+                    schedule_to_close_timeout=LLM_ACTIVITY_SCHEDULE_TO_CLOSE_TIMEOUT,
+                    start_to_close_timeout=LLM_ACTIVITY_START_TO_CLOSE_TIMEOUT,
+                    retry_policy=RetryPolicy(
+                        initial_interval=timedelta(seconds=5), backoff_coefficient=1
+                    ),
+                )
 
-                        waiting_for_confirm = True
+                tool_data["force_confirm"] = self.show_tool_args_confirmation
+                self.tool_data = tool_data
 
-                        # We have needed arguments, if we want to force the user to confirm, set that up
-                        if self.show_tool_args_confirmation:
-                            self.confirmed = False  # set that we're not confirmed
-                            workflow.logger.info("Waiting for user confirm signal...")
-                        # if we have all needed arguments (handled above) and not holding for a debugging confirm, proceed:
-                        else:
-                            self.confirmed = True
-                    # else if the next step is to pick a new goal, set that to be the goal
-                    elif next_step == "pick-new-goal":
-                        workflow.logger.info("All steps completed. Resetting goal.")
-                        self.change_goal("goal_choose_agent_type")
+                # process the tool as dictated by the prompt response - what to do next, and with which tool
+                next_step = tool_data.get("next")
+                current_tool = tool_data.get("tool")
 
-                    # else if the next step is to be done with the conversation such as if the user requests it via asking to "end conversation"
-                    elif next_step == "done":
-                        self.add_message("agent", tool_data)
+                workflow.logger.info(
+                    f"next_step: {next_step}, current tool is {current_tool}"
+                )
 
-                        # here we could send conversation to AI for analysis
+                # make sure we're ready to run the tool & have everything we need
+                if next_step == "confirm" and current_tool:
+                    args = tool_data.get("args", {})
+                    # if we're missing arguments, ask for them
+                    if await helpers.handle_missing_args(
+                        current_tool, args, tool_data, self.prompt_queue
+                    ):
+                        continue
 
-                        # end the workflow
-                        return str(self.conversation_history)
+                    waiting_for_confirm = True
 
+                    # We have needed arguments, if we want to force the user to confirm, set that up
+                    if self.show_tool_args_confirmation:
+                        self.confirmed = False  # set that we're not confirmed
+                        workflow.logger.info("Waiting for user confirm signal...")
+                    # if we have all needed arguments (handled above) and not holding for a debugging confirm, proceed:
+                    else:
+                        self.confirmed = True
+                # else if the next step is to pick a new goal, set that to be the goal
+                elif next_step == "pick-new-goal":
+                    workflow.logger.info("All steps completed. Resetting goal.")
+                    self.change_goal("goal_choose_agent_type")
+
+                # else if the next step is to be done with the conversation such as if the user requests it via asking to "end conversation"
+                elif next_step == "done":
                     self.add_message("agent", tool_data)
-                    await helpers.continue_as_new_if_needed(
-                        self.conversation_history,
-                        self.prompt_queue,
-                        self.goal,
-                        MAX_TURNS_BEFORE_CONTINUE,
-                        self.add_message,
-                    )
-        finally:
-            await self.cleanup_session()
+
+                    # here we could send conversation to AI for analysis
+
+                    # end the workflow
+                    return str(self.conversation_history)
+
+                self.add_message("agent", tool_data)
+                await helpers.continue_as_new_if_needed(
+                    self.conversation_history,
+                    self.prompt_queue,
+                    self.goal,
+                    MAX_TURNS_BEFORE_CONTINUE,
+                    self.add_message,
+                )
 
     # Signal that comes from api/main.py via a post to /send-prompt
     @workflow.signal
@@ -305,18 +300,6 @@ class AgentGoalWorkflow:
     def get_latest_tool_data(self) -> Optional[ToolData]:
         """Query handler to retrieve the latest tool data response if available."""
         return self.tool_data
-
-    async def cleanup_session(self) -> None:
-        """Close the per-session Ably Realtime client to free the WebSocket connection."""
-        try:
-            await workflow.execute_activity_method(
-                ToolActivities.cleanup_session_client,
-                args=[workflow.info().workflow_id],
-                schedule_to_close_timeout=timedelta(seconds=10),
-                start_to_close_timeout=timedelta(seconds=10),
-            )
-        except Exception:
-            workflow.logger.warning("Failed to cleanup session client (non-fatal)")
 
     def add_message(self, actor: str, response: Union[str, Dict[str, Any]]) -> None:
         """Add a message to the conversation history.

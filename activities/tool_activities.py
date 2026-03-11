@@ -14,8 +14,8 @@ from temporalio.exceptions import ApplicationError
 
 from activities.ably_publisher import (
     append_token,
-    close_session_ably_client,
     complete_stream,
+    create_session_ably_client,
     create_stream_message,
     enter_agent_presence,
     leave_agent_presence,
@@ -166,16 +166,27 @@ class ToolActivities:
             # Create an Ably message for streaming (message-per-response pattern).
             channel_name = f"ai:{activity.info().workflow_id}"
 
-            # Enter presence so all subscribers see the agent is thinking.
-            # This fires before the LLM call, covering the "waiting for first
-            # token" gap that would otherwise only show in the sending tab.
-            if stream_to_ably:
-                await enter_agent_presence(channel_name)
+            # Create ONE Ably client for the entire activity. All helpers
+            # (presence, create_stream, append_token, complete_stream) share
+            # this connection. This is correct because these are all calls
+            # within a single Temporal activity — NOT separate activities.
+            # The client is closed in the finally block.
+            ably_client = (
+                await create_session_ably_client(activity.info().workflow_id)
+                if stream_to_ably
+                else None
+            )
 
             try:
+                # Enter presence so all subscribers see the agent is thinking.
+                # This fires before the LLM call, covering the "waiting for first
+                # token" gap that would otherwise only show in the sending tab.
+                if ably_client:
+                    await enter_agent_presence(channel_name, client=ably_client)
+
                 msg_serial = (
-                    await create_stream_message(channel_name)
-                    if stream_to_ably
+                    await create_stream_message(channel_name, client=ably_client)
+                    if ably_client
                     else None
                 )
 
@@ -203,7 +214,8 @@ class ToolActivities:
                                 if current_len > last_response_len:
                                     delta = parsed["response"][last_response_len:]
                                     await append_token(
-                                        channel_name, msg_serial, delta
+                                        channel_name, msg_serial, delta,
+                                        client=ably_client,
                                     )
                                     last_response_len = current_len
                         except (ValueError, KeyError):
@@ -227,14 +239,16 @@ class ToolActivities:
                         channel_name,
                         msg_serial,
                         structured_response=structured,
+                        client=ably_client,
                     )
 
                 return parsed_response
             finally:
                 # Always leave presence — even on error. If the worker crashes
                 # before this runs, Ably auto-fires presence leave on disconnect.
-                if stream_to_ably:
-                    await leave_agent_presence(channel_name)
+                if ably_client:
+                    await leave_agent_presence(channel_name, client=ably_client)
+                    await ably_client.close()
         except Exception as e:
             print(f"Error in LLM completion: {str(e)}")
             raise
@@ -261,11 +275,6 @@ class ToolActivities:
         response_content = response_content.strip()
 
         return response_content
-
-    @activity.defn
-    async def cleanup_session_client(self, session_id: str) -> None:
-        """Close the per-session Ably Realtime client when the workflow completes."""
-        await close_session_ably_client(session_id)
 
     @activity.defn
     async def get_wf_env_vars(self, input: EnvLookupInput) -> EnvLookupOutput:

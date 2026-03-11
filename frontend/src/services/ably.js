@@ -77,7 +77,7 @@ function parseMessageData(data) {
  *
  * Returns { streamingText, isStreaming, agentPresent }.
  */
-export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') {
+export function useAblySession(onSessionMessage, workflowId) {
     const [streamingText, setStreamingText] = useState('');
     const [isStreaming, setIsStreaming] = useState(false);
     const [agentPresent, setAgentPresent] = useState(false);
@@ -88,6 +88,7 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
     onSessionMessageRef.current = onSessionMessage;
 
     useEffect(() => {
+        if (!workflowId) return; // Wait until we know the workflow ID
         let mounted = true;
         const channelName = `ai:${workflowId}`;
 

@@ -127,7 +127,7 @@ async def get_conversation_history():
         description = await handle.describe()
         if description.status in failed_states:
             print("Workflow is in a failed state. Returning empty history.")
-            return []
+            return {"messages": [], "workflowId": _get_workflow_id()}
 
         # Set a timeout for the query
         try:
@@ -135,7 +135,7 @@ async def get_conversation_history():
                 handle.query("get_conversation_history"),
                 timeout=5,  # Timeout after 5 seconds
             )
-            return conversation_history
+            return {"messages": conversation_history, "workflowId": _get_workflow_id()}
         except asyncio.TimeoutError:
             raise HTTPException(
                 status_code=404,
@@ -153,8 +153,8 @@ async def get_conversation_history():
             )
 
         if "workflow not found" in error_message:
-            await start_workflow()
-            return []
+            result = await start_workflow()
+            return {"messages": [], "workflowId": result.get("workflowId", _get_workflow_id())}
         else:
             # For other Temporal errors, return a 500
             raise HTTPException(
