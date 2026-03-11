@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import os
@@ -14,6 +15,7 @@ from temporalio.exceptions import ApplicationError
 
 from activities.ably_publisher import (
     append_token,
+    close_after_handover,
     complete_stream,
     create_session_ably_client,
     create_stream_message,
@@ -195,6 +197,10 @@ class ToolActivities:
                 # helper that handles fragment assembly and terminal status detection.
                 accumulated = ""
                 last_response_len = 0
+                # Don't await each append — pipeline them for throughput.
+                # Realtime publishes are pipelined over the WebSocket; awaiting
+                # each one would serialise round-trips and make streaming visibly slow.
+                append_tasks: list[asyncio.Task] = []
 
                 # Use async streaming so the event loop yields between chunks,
                 # allowing Ably WebSocket sends to happen naturally.
@@ -213,13 +219,26 @@ class ToolActivities:
                                 current_len = len(parsed["response"])
                                 if current_len > last_response_len:
                                     delta = parsed["response"][last_response_len:]
-                                    await append_token(
-                                        channel_name, msg_serial, delta,
-                                        client=ably_client,
+                                    # Fire-and-forget: don't await — pipeline for throughput
+                                    append_tasks.append(
+                                        asyncio.create_task(
+                                            append_token(
+                                                channel_name, msg_serial, delta,
+                                                client=ably_client,
+                                            )
+                                        )
                                     )
                                     last_response_len = current_len
                         except (ValueError, KeyError):
                             pass  # Partial JSON not yet parseable
+
+                # Settle all pipelined appends; if any failed, the complete_stream
+                # update below will carry the full text as a fallback.
+                if append_tasks:
+                    results = await asyncio.gather(*append_tasks, return_exceptions=True)
+                    failed = [r for r in results if isinstance(r, Exception)]
+                    if failed:
+                        print(f"[ably] {len(failed)}/{len(results)} appends failed")
 
                 response_content = self.sanitize_json_response(accumulated)
                 activity.logger.info(
@@ -242,13 +261,25 @@ class ToolActivities:
                         client=ably_client,
                     )
 
+                # Normal path: leave with handing-over and keep connection alive
+                # until the next activity enters presence (or 15s timeout).
+                if ably_client:
+                    await leave_agent_presence(channel_name, client=ably_client)
+                    # Fire-and-forget: the activity returns immediately while the
+                    # connection lingers to prevent a spurious bare leave.
+                    asyncio.create_task(
+                        close_after_handover(ably_client, channel_name)
+                    )
+                    ably_client = None  # Prevent close in except below
+
                 return parsed_response
-            finally:
-                # Always leave presence — even on error. If the worker crashes
-                # before this runs, Ably auto-fires presence leave on disconnect.
+            except Exception:
+                # On error, close immediately (no handover)
                 if ably_client:
                     await leave_agent_presence(channel_name, client=ably_client)
                     await ably_client.close()
+                    ably_client = None  # Prevent double-close in outer except
+                raise
         except Exception as e:
             print(f"Error in LLM completion: {str(e)}")
             raise

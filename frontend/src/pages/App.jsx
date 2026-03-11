@@ -127,7 +127,7 @@ export default function App() {
                     setLastMessage(lastMsg);
                 } else {
                     setLoading(false);
-                    setDone(true);
+                    setDone(false);
                     setLastMessage(null);
                 }
 

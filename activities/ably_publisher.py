@@ -50,6 +50,7 @@ back to Temporal after every agent response.
 See: https://ably.com/docs/ai-transport/token-streaming/message-per-response
 """
 
+import asyncio
 import os
 from typing import Optional
 
@@ -266,3 +267,45 @@ async def leave_agent_presence(
                 await client.close()
     except Exception as e:
         print(f"[presence] leave failed (non-fatal): {e}")
+
+
+async def close_after_handover(
+    client: AblyRealtime, channel_name: str, timeout_s: float = 15.0
+) -> None:
+    """Close a session client safely during a presence handover.
+
+    After an activity calls presence.leave({ status: 'handing-over' }), the
+    next activity will create a new client and enter presence. If we close
+    immediately, the connection drop fires a bare presence leave that arrives
+    at the frontend *before* the next activity has entered — causing a brief
+    "agent disconnected" flicker.
+
+    This helper keeps the connection alive until one of:
+      a) A new presence enter from a temporal-agent:* member → close immediately
+      b) The timeout (default 15s) elapses → close anyway
+
+    Fire-and-forget safe: call with asyncio.create_task() from the activity's
+    finally block so the activity can return immediately.
+    """
+    try:
+        channel = client.channels.get(channel_name)
+        resolved = asyncio.Event()
+
+        async def on_presence(msg):
+            if msg.action == "enter" and (msg.client_id or "").startswith(
+                "temporal-agent:"
+            ):
+                resolved.set()
+
+        await channel.presence.subscribe(on_presence)
+
+        try:
+            await asyncio.wait_for(resolved.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            pass  # Timeout — close anyway
+
+        channel.presence.unsubscribe(on_presence)
+    except Exception as e:
+        print(f"[presence] close_after_handover error (non-fatal): {e}")
+    finally:
+        await client.close()

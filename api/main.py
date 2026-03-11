@@ -135,7 +135,9 @@ async def get_conversation_history():
                 handle.query("get_conversation_history"),
                 timeout=5,  # Timeout after 5 seconds
             )
-            return {"messages": conversation_history, "workflowId": _get_workflow_id()}
+            # The workflow query returns {"messages": [...]}, unwrap to a flat array
+            messages = conversation_history.get("messages", []) if isinstance(conversation_history, dict) else conversation_history
+            return {"messages": messages, "workflowId": _get_workflow_id()}
         except asyncio.TimeoutError:
             raise HTTPException(
                 status_code=404,
@@ -152,7 +154,7 @@ async def get_conversation_history():
                 status_code=404, detail="Workflow worker unavailable or not found."
             )
 
-        if "workflow not found" in error_message:
+        if "workflow not found" in error_message or "failed state" in error_message.lower():
             result = await start_workflow()
             return {"messages": [], "workflowId": result.get("workflowId", _get_workflow_id())}
         else:

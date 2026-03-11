@@ -96,6 +96,17 @@ export function useAblySession(onSessionMessage, workflowId) {
         const channel = client.channels.get(channelName);
         channelRef.current = channel;
 
+        // Presence state helpers — defined here so both message handlers and
+        // presence handlers can use them within the same effect closure.
+        const handoverTimeoutRef = { current: null };
+        const clearAgentPresence = () => {
+            if (handoverTimeoutRef.current) {
+                clearTimeout(handoverTimeoutRef.current);
+                handoverTimeoutRef.current = null;
+            }
+            setAgentPresent(false);
+        };
+
         // SIMPLIFICATION OPPORTUNITY: Consumers must manually check message status to detect
         // terminal states. The SDK should provide built-in terminal status detection.
         channel.subscribe((message) => {
@@ -112,6 +123,12 @@ export function useAblySession(onSessionMessage, workflowId) {
                             // Attach the Ably message id so the frontend can
                             // match this echo against its optimistic entry.
                             structured._ablyMessageId = message.id;
+
+                            // Clear presence immediately when the agent's turn is over
+                            if (structured.next === 'question' || structured.next === 'confirm' || structured.next === 'done') {
+                                clearAgentPresence();
+                            }
+
                             onSessionMessageRef.current?.(structured);
                         }
                         break;
@@ -156,6 +173,16 @@ export function useAblySession(onSessionMessage, workflowId) {
                         activeSerialRef.current = null;
                         setIsStreaming(false);
                         setStreamingText('');
+
+                        // The `next` field tells us whether the agent's turn is over.
+                        // "question" or "confirm" = agent is waiting for user input.
+                        // "tool" = more steps coming (presence handover bridges the gap).
+                        // Clear presence immediately when the turn is over so the input
+                        // enables without waiting for the 2s handover grace period.
+                        if (structured.next === 'question' || structured.next === 'confirm' || structured.next === 'done') {
+                            clearAgentPresence();
+                        }
+
                         onSessionMessageRef.current?.(structured);
                         break;
                     }
@@ -177,7 +204,6 @@ export function useAblySession(onSessionMessage, workflowId) {
         //
         // On "handing-over" we keep agentPresent true briefly so the UI doesn't
         // flicker between steps. On a crash leave we clear it immediately.
-        const handoverTimeoutRef = { current: null };
         channel.presence.subscribe((msg) => {
             if (!mounted) return;
             if (msg.action === 'enter' || msg.action === 'update') {
