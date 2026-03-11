@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import uuid
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -18,6 +19,26 @@ from workflows.agent_goal_workflow import AgentGoalWorkflow
 
 app = FastAPI()
 temporal_client: Optional[Client] = None
+
+# Current active workflow/session ID. Generated fresh for each session so
+# multiple browser sessions (or sequential restarts) get unique Temporal
+# workflow IDs and unique Ably channel names.
+_current_workflow_id: Optional[str] = None
+
+
+def _get_workflow_id() -> str:
+    """Return the current session workflow ID, creating one if needed."""
+    global _current_workflow_id
+    if _current_workflow_id is None:
+        _current_workflow_id = f"agent-workflow-{uuid.uuid4()}"
+    return _current_workflow_id
+
+
+def _new_workflow_id() -> str:
+    """Generate a fresh session workflow ID."""
+    global _current_workflow_id
+    _current_workflow_id = f"agent-workflow-{uuid.uuid4()}"
+    return _current_workflow_id
 
 # Load environment variables
 load_dotenv()
@@ -62,6 +83,7 @@ async def get_ably_token():
     from ably import AblyRest
 
     client = AblyRest(api_key)
+    # DEMO SHORTCUT: Production would scope capabilities to the specific session channel: ai:support:{session_id}
     token_request = await client.auth.create_token_request(
         {"capability": {"ai:*": ["subscribe", "history", "presence"]}}
     )
@@ -73,7 +95,7 @@ async def get_tool_data():
     """Calls the workflow's 'get_tool_data' query."""
     try:
         # Get workflow handle
-        handle = temporal_client.get_workflow_handle("agent-workflow")
+        handle = temporal_client.get_workflow_handle(_get_workflow_id())
 
         # Check if the workflow is completed
         workflow_status = await handle.describe()
@@ -94,7 +116,7 @@ async def get_tool_data():
 async def get_conversation_history():
     """Calls the workflow's 'get_conversation_history' query."""
     try:
-        handle = temporal_client.get_workflow_handle("agent-workflow")
+        handle = temporal_client.get_workflow_handle(_get_workflow_id())
 
         failed_states = [
             WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_TERMINATED,
@@ -145,7 +167,7 @@ async def get_agent_goal():
     """Calls the workflow's 'get_agent_goal' query."""
     try:
         # Get workflow handle
-        handle = temporal_client.get_workflow_handle("agent-workflow")
+        handle = temporal_client.get_workflow_handle(_get_workflow_id())
 
         # Check if the workflow is completed
         workflow_status = await handle.describe()
@@ -164,7 +186,7 @@ async def get_agent_goal():
 
 @app.post("/send-prompt")
 async def send_prompt(prompt: str, messageId: str = None):
-    workflow_id = "agent-workflow"
+    workflow_id = _get_workflow_id()
     channel_name = f"ai:{workflow_id}"
 
     # Publish user message to Ably so ALL subscribers see it (durable session).
@@ -192,13 +214,13 @@ async def send_prompt(prompt: str, messageId: str = None):
         start_signal_args=[prompt],
     )
 
-    return {"message": f"Prompt '{prompt}' sent to workflow {workflow_id}."}
+    return {"message": f"Prompt '{prompt}' sent to workflow {workflow_id}.", "workflowId": workflow_id}
 
 
 @app.post("/confirm")
 async def send_confirm():
     """Sends a 'confirm' signal to the workflow and publishes to Ably."""
-    workflow_id = "agent-workflow"
+    workflow_id = _get_workflow_id()
     channel_name = f"ai:{workflow_id}"
 
     # Publish confirmation to Ably so all subscribers see it
@@ -215,7 +237,7 @@ async def send_confirm():
 @app.post("/end-chat")
 async def end_chat():
     """Sends a 'end_chat' signal to the workflow."""
-    workflow_id = "agent-workflow"
+    workflow_id = _get_workflow_id()
 
     try:
         handle = temporal_client.get_workflow_handle(workflow_id)
@@ -236,13 +258,13 @@ async def start_workflow():
         agent_goal=initial_agent_goal,
     )
 
-    workflow_id = "agent-workflow"
-    channel_name = f"ai:{workflow_id}"
+    old_workflow_id = _get_workflow_id()
+    old_channel_name = f"ai:{old_workflow_id}"
 
-    # Notify all Ably subscribers to clear their conversation state.
+    # Notify all Ably subscribers on the OLD channel to clear their state.
     # This keeps every tab/device in sync when a new chat starts.
     await publish_complete_message(
-        channel_name,
+        old_channel_name,
         json.dumps({"type": "session_reset"}),
     )
 
@@ -250,10 +272,14 @@ async def start_workflow():
     # (Temporal best practice — atomic, preserves execution chain).
     # If no workflow exists, start a fresh one.
     try:
-        handle = temporal_client.get_workflow_handle(workflow_id)
+        handle = temporal_client.get_workflow_handle(old_workflow_id)
         await handle.signal("reset_conversation")
     except TemporalError:
         pass  # No running workflow — start fresh below
+
+    # Generate a new session-scoped workflow ID so concurrent sessions
+    # don't collide on the same Temporal workflow or Ably channel.
+    workflow_id = _new_workflow_id()
 
     # Start workflow (or re-start after ContinueAsNew completes).
     # start_workflow with the same ID is idempotent if already running.
@@ -267,5 +293,6 @@ async def start_workflow():
     )
 
     return {
-        "message": f"Workflow started with goal's starter prompt: {initial_agent_goal.starter_prompt}."
+        "message": f"Workflow started with goal's starter prompt: {initial_agent_goal.starter_prompt}.",
+        "workflowId": workflow_id,
     }
