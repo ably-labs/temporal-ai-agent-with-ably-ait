@@ -14,6 +14,7 @@ from temporalio.exceptions import ApplicationError
 
 from activities.ably_publisher import (
     append_token,
+    close_session_ably_client,
     complete_stream,
     create_stream_message,
     enter_agent_presence,
@@ -178,6 +179,9 @@ class ToolActivities:
                     else None
                 )
 
+                # SIMPLIFICATION OPPORTUNITY: Every AI Transport consumer writes this same
+                # accumulation logic. The SDK should provide a built-in subscribe_accumulated()
+                # helper that handles fragment assembly and terminal status detection.
                 accumulated = ""
                 last_response_len = 0
 
@@ -257,6 +261,11 @@ class ToolActivities:
         response_content = response_content.strip()
 
         return response_content
+
+    @activity.defn
+    async def cleanup_session_client(self, session_id: str) -> None:
+        """Close the per-session Ably Realtime client when the workflow completes."""
+        await close_session_ably_client(session_id)
 
     @activity.defn
     async def get_wf_env_vars(self, input: EnvLookupInput) -> EnvLookupOutput:

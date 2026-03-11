@@ -95,6 +95,8 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
         const channel = client.channels.get(channelName);
         channelRef.current = channel;
 
+        // SIMPLIFICATION OPPORTUNITY: Consumers must manually check message status to detect
+        // terminal states. The SDK should provide built-in terminal status detection.
         channel.subscribe((message) => {
             if (!mounted) return;
             switch (message.action) {
@@ -120,6 +122,9 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
                     setStreamingText(message.data || '');
                     break;
 
+                // SIMPLIFICATION OPPORTUNITY: Every AI Transport consumer writes this same
+                // accumulation logic. The SDK should provide a built-in subscribe_accumulated()
+                // helper that handles fragment assembly and terminal status detection.
                 case 'message.append': {
                     if (!responsesRef.current.has(message.serial)) {
                         responsesRef.current.set(message.serial, '');
@@ -164,13 +169,35 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
 
         // Presence: the agent enters presence while processing a prompt.
         // All subscribers see this, so every tab shows a thinking indicator.
-        // If the worker crashes, Ably auto-fires a leave event.
+        //
+        // Leave events carry data to distinguish deliberate transitions from crashes:
+        //   - {status: "handing-over"}: agent finished a step, will re-enter shortly
+        //   - no data (or missing status): worker crashed, Ably auto-fired leave
+        //
+        // On "handing-over" we keep agentPresent true briefly so the UI doesn't
+        // flicker between steps. On a crash leave we clear it immediately.
+        const handoverTimeoutRef = { current: null };
         channel.presence.subscribe((msg) => {
             if (!mounted) return;
             if (msg.action === 'enter' || msg.action === 'update') {
+                if (handoverTimeoutRef.current) {
+                    clearTimeout(handoverTimeoutRef.current);
+                    handoverTimeoutRef.current = null;
+                }
                 setAgentPresent(true);
             } else if (msg.action === 'leave') {
-                setAgentPresent(false);
+                const isHandover = msg.data?.status === 'handing-over';
+                if (isHandover) {
+                    // Brief grace period — agent will re-enter for the next step.
+                    // If it doesn't re-enter within 2s, clear the indicator.
+                    handoverTimeoutRef.current = setTimeout(() => {
+                        if (mounted) setAgentPresent(false);
+                        handoverTimeoutRef.current = null;
+                    }, 2000);
+                } else {
+                    // Crash or final leave — clear immediately.
+                    setAgentPresent(false);
+                }
             }
         });
 
@@ -217,6 +244,9 @@ export function useAblySession(onSessionMessage, workflowId = 'agent-workflow') 
 
         return () => {
             mounted = false;
+            if (handoverTimeoutRef.current) {
+                clearTimeout(handoverTimeoutRef.current);
+            }
             channel.unsubscribe();
             channel.presence.unsubscribe();
         };
